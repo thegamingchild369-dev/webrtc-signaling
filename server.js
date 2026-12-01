@@ -23,7 +23,40 @@ const HTTP_POLL_HOLD_MS = 10000;          // 10s default long-poll hold (safe un
 const HTTP_POLL_MAX_HOLD_MS = 15000;
 const HTTP_BATCH_DELAY_MS = 20;           // Coalesce burst frames into one HTTP poll response
 const HTTP_IDLE_TIMEOUT_MS = 65000;       // 65s idle timeout for HTTP polling clients
-const HTTP_MAX_QUEUE_BYTES = 2 * 1024 * 1024;
+const HTTP_MAX_QUEUE_BYTES = 4 * 1024 * 1024;
+const HTTP_HARD_QUEUE_BYTES = 12 * 1024 * 1024;
+const WS_MAX_BACKPRESSURE_BYTES = 10 * 1024 * 1024;
+
+// Optimized file streaming & anti-spam limits
+const MAX_DIRECT_FILE_PACKET_BYTES = 3 * 1024 * 1024; // Files > 2 MB use chunked streaming (kind=5)
+const MAX_FILE_CHUNK_PACKET_BYTES = 512 * 1024;       // Hard per-chunk cap so no frame spikes RAM
+const FILE_CHUNK_START = 1;
+const FILE_CHUNK_DATA = 2;
+const FILE_CHUNK_END = 3;
+const FILE_CHUNK_CANCEL = 4;
+
+const CHAT_WINDOW_MS = 5000;
+const CHAT_MAX_PER_WINDOW = 5;
+const CHAT_MIN_INTERVAL_MS = 450;
+const CHAT_DUP_WINDOW_MS = 12000;
+const CHAT_MAX_DUPLICATES = 2;
+const MTX_SIG = '\u2062';
+const MTX_WINDOW_MS = 5000;
+const MTX_MAX_PER_WINDOW = 25;
+const FILE_START_WINDOW_MS = 20000;
+const FILE_MAX_STARTS_PER_WINDOW = 4;
+const FILE_CHUNK_WINDOW_MS = 1000;
+const FILE_MAX_CHUNKS_PER_SEC = 40;
+const JOIN_WINDOW_MS = 15000;
+const JOIN_MAX_PER_WINDOW = 6;
+const CREATE_ROOM_WINDOW_MS = 30000;
+const CREATE_ROOM_MAX_PER_WINDOW = 3;
+const SCREEN_TOGGLE_WINDOW_MS = 10000;
+const SCREEN_MAX_TOGGLES_PER_WINDOW = 4;
+const ADMIN_AUTH_WINDOW_MS = 60000;
+const ADMIN_AUTH_MAX_FAILS = 5;
+const JSON_FLOOD_WINDOW_MS = 5000;
+const JSON_FLOOD_MAX_PER_WINDOW = 45;
 
 // Encrypted inner envelope types (never visible in plaintext on the wire)
 const INNER_JSON = 1;
@@ -339,6 +372,59 @@ function encodeInnerBatch(items) {
   return out;
 }
 
+// ================= ANTI-SPAM & RATE LIMITING =================
+function createRateState() {
+  return {
+    jsonTimes: [],
+    chatTimes: [],
+    mtxTimes: [],
+    lastChatAt: 0,
+    lastChatText: '',
+    lastChatDupCount: 0,
+    lastChatDupAt: 0,
+    chatStrikes: 0,
+    chatMutedUntil: 0,
+    fileStartTimes: [],
+    fileChunkTimes: [],
+    activeChunkTransferAt: 0,
+    joinTimes: [],
+    createRoomTimes: [],
+    screenToggleTimes: [],
+    adminFailTimes: [],
+    lastNoticeByScope: {}
+  };
+}
+
+function pruneAndCount(arr, now, windowMs) {
+  const cutoff = now - windowMs;
+  while (arr.length > 0 && arr[0] <= cutoff) {
+    arr.shift();
+  }
+  return arr.length;
+}
+
+function consumeRateSlot(arr, now, windowMs, maxCount) {
+  if (pruneAndCount(arr, now, windowMs) >= maxCount) {
+    const retryAfterMs = Math.max(250, (arr[0] + windowMs) - now);
+    return { allowed: false, retryAfterMs };
+  }
+  arr.push(now);
+  return { allowed: true, retryAfterMs: 0 };
+}
+
+function sendRateLimitNotice(client, scope, message, retryAfterMs = 0) {
+  const now = Date.now();
+  const prev = client.rate.lastNoticeByScope[scope] || 0;
+  if (now - prev < 1200) return;
+  client.rate.lastNoticeByScope[scope] = now;
+  client.sendJSON({
+    type: 'rate-limit',
+    scope,
+    retryAfterMs: Math.max(0, Math.round(retryAfterMs)),
+    message
+  });
+}
+
 function createWsClient(socket) {
   return {
     id: crypto.randomBytes(4).toString('hex'),
@@ -355,6 +441,7 @@ function createWsClient(socket) {
     showAdminTag: false,
     hidden: false,
     trolls: new Set(),
+    rate: createRateState(),
     missedPings: 0,
     lastSeen: Date.now(),
     closed: false,
@@ -373,6 +460,7 @@ function createWsClient(socket) {
     sendBinary(buf, dropIfBackedUp = false) {
       if (this.closed || this.socket.destroyed || !this.cryptoReady) return;
       if (dropIfBackedUp && this.socket.writableLength > 192 * 1024) return;
+      if (!dropIfBackedUp && this.socket.writableLength > WS_MAX_BACKPRESSURE_BYTES) return;
       try {
         const enc = encryptEnvelope(this.crypto, INNER_BINARY, buf);
         this.socket.write(encodeFrame(0x2, enc));
@@ -414,6 +502,7 @@ function createHttpClient(sessionCrypto) {
     showAdminTag: false,
     hidden: false,
     trolls: new Set(),
+    rate: createRateState(),
     lastSeen: Date.now(),
     closed: false,
     queue: [],
@@ -476,6 +565,9 @@ function createHttpClient(sessionCrypto) {
         } else {
           break;
         }
+      }
+      if (this.queuedBytes + payloadBuf.length > HTTP_HARD_QUEUE_BYTES) {
+        return;
       }
       this.queue.push({ frameType, payload: payloadBuf, droppable: dropIfBackedUp });
       this.queuedBytes += payloadBuf.length;
@@ -635,6 +727,7 @@ function leaveRoom(client) {
   client.room = null;
   client.hidden = false;
   client.screenSharing = false;
+  if (client.rate) client.rate.activeChunkTransferAt = 0;
   client.trolls.clear();
   if (roomObj) {
     roomObj.members.delete(client);
@@ -684,6 +777,23 @@ function joinRoom(client, rawRoom, rawName, rawCover) {
   if (!roomName) return;
 
   if (client.room === roomName) return;
+
+  if (!client.isAdmin) {
+    const now = Date.now();
+    const joinCheck = consumeRateSlot(client.rate.joinTimes, now, JOIN_WINDOW_MS, JOIN_MAX_PER_WINDOW);
+    if (!joinCheck.allowed) {
+      sendRateLimitNotice(client, 'room', `Slow down — wait ${Math.ceil(joinCheck.retryAfterMs / 1000)}s before switching rooms again.`, joinCheck.retryAfterMs);
+      return;
+    }
+    if (!rooms.has(roomName)) {
+      const createCheck = consumeRateSlot(client.rate.createRoomTimes, now, CREATE_ROOM_WINDOW_MS, CREATE_ROOM_MAX_PER_WINDOW);
+      if (!createCheck.allowed) {
+        sendRateLimitNotice(client, 'room', `Too many new rooms created. Wait ${Math.ceil(createCheck.retryAfterMs / 1000)}s.`, createCheck.retryAfterMs);
+        return;
+      }
+    }
+  }
+
   leaveRoom(client);
 
   client.name = String(rawName || client.name || 'User').trim().slice(0, 28) || 'User';
@@ -744,6 +854,14 @@ function handleTextMessage(client, text) {
   if (msg.type === 'close') {
     disconnectClient(client);
     return;
+  }
+
+  if (msg.type !== 'version-check' && !client.isAdmin) {
+    const floodCheck = consumeRateSlot(client.rate.jsonTimes, Date.now(), JSON_FLOOD_WINDOW_MS, JSON_FLOOD_MAX_PER_WINDOW);
+    if (!floodCheck.allowed) {
+      sendRateLimitNotice(client, 'general', 'Too many requests. Slow down for a moment.', floodCheck.retryAfterMs);
+      return;
+    }
   }
 
   if (msg.type === 'version-check') {
@@ -815,7 +933,18 @@ function handleTextMessage(client, text) {
   } else if (msg.type === 'rooms') {
     client.sendJSON({ type: 'rooms', rooms: getRoomList(client.isAdmin) });
   } else if (msg.type === 'admin-auth') {
+    const now = Date.now();
+    if (pruneAndCount(client.rate.adminFailTimes, now, ADMIN_AUTH_WINDOW_MS) >= ADMIN_AUTH_MAX_FAILS) {
+      client.sendJSON({ type: 'admin-auth', ok: false });
+      sendRateLimitNotice(client, 'admin', 'Too many failed admin attempts. Try again in a minute.', ADMIN_AUTH_WINDOW_MS);
+      return;
+    }
     const ok = String(msg.password || '').trim() === ADMIN_PASSWORD;
+    if (!ok) {
+      client.rate.adminFailTimes.push(now);
+    } else {
+      client.rate.adminFailTimes.length = 0;
+    }
     client.isAdmin = ok;
     if (ok) {
       client.showAdminTag = msg.showAdminTag === true;
@@ -965,6 +1094,13 @@ function handleTextMessage(client, text) {
   } else if (msg.type === 'screen-state' && client.room) {
     const active = Boolean(msg.active) && !client.hidden;
     if (client.screenSharing === active) return;
+    if (!client.isAdmin) {
+      const screenCheck = consumeRateSlot(client.rate.screenToggleTimes, Date.now(), SCREEN_TOGGLE_WINDOW_MS, SCREEN_MAX_TOGGLES_PER_WINDOW);
+      if (!screenCheck.allowed) {
+        sendRateLimitNotice(client, 'screen', `Wait ${Math.ceil(screenCheck.retryAfterMs / 1000)}s before toggling screen share again.`, screenCheck.retryAfterMs);
+        return;
+      }
+    }
     client.screenSharing = active;
     const roomObj = rooms.get(client.room);
     if (roomObj) {
@@ -979,8 +1115,61 @@ function handleTextMessage(client, text) {
       }
     }
   } else if (msg.type === 'chat' && client.room) {
-    const clean = String(msg.text || '').trim().slice(0, 1000);
+    const rawText = String(msg.text || '');
+    const isMtxPacket = rawText.startsWith(MTX_SIG);
+    const clean = isMtxPacket
+      ? rawText.trim().slice(0, 1000)
+      : rawText.trim().replace(/\n{4,}/g, '\n\n\n').slice(0, 1000);
     if (!clean) return;
+
+    const now = Date.now();
+    if (isMtxPacket) {
+      const mtxCheck = consumeRateSlot(client.rate.mtxTimes, now, MTX_WINDOW_MS, MTX_MAX_PER_WINDOW);
+      if (!mtxCheck.allowed) return;
+    } else if (!client.isAdmin) {
+      const r = client.rate;
+      if (r.chatMutedUntil > now) {
+        const waitMs = r.chatMutedUntil - now;
+        sendRateLimitNotice(client, 'chat', `Spam cooldown active — wait ${Math.ceil(waitMs / 1000)}s before sending another message.`, waitMs);
+        return;
+      }
+
+      const normText = clean.toLowerCase().replace(/\s+/g, ' ');
+      const tooFast = (now - r.lastChatAt) < CHAT_MIN_INTERVAL_MS;
+      const isDup = normText === r.lastChatText && (now - r.lastChatDupAt) < CHAT_DUP_WINDOW_MS;
+      const dupExceeded = isDup && r.lastChatDupCount >= CHAT_MAX_DUPLICATES;
+      const windowCheck = tooFast || dupExceeded
+        ? { allowed: false, retryAfterMs: tooFast ? (CHAT_MIN_INTERVAL_MS - (now - r.lastChatAt)) : 3000 }
+        : consumeRateSlot(r.chatTimes, now, CHAT_WINDOW_MS, CHAT_MAX_PER_WINDOW);
+
+      if (!windowCheck.allowed) {
+        r.chatStrikes++;
+        if (r.chatStrikes >= 3) {
+          const muteMs = r.chatStrikes >= 5 ? 15000 : 5000;
+          r.chatMutedUntil = now + muteMs;
+          sendRateLimitNotice(client, 'chat', `Too much spam — chat paused for ${Math.ceil(muteMs / 1000)}s.`, muteMs);
+        } else if (dupExceeded) {
+          sendRateLimitNotice(client, 'chat', 'Please do not spam the same message repeatedly.', 3000);
+        } else {
+          sendRateLimitNotice(client, 'chat', `Slow down — wait ${Math.max(1, Math.ceil(windowCheck.retryAfterMs / 1000))}s before sending another message.`, windowCheck.retryAfterMs);
+        }
+        return;
+      }
+
+      r.lastChatAt = now;
+      if (isDup) {
+        r.lastChatDupCount++;
+        r.lastChatDupAt = now;
+      } else {
+        r.lastChatText = normText;
+        r.lastChatDupCount = 1;
+        r.lastChatDupAt = now;
+      }
+      if (r.chatStrikes > 0 && r.chatTimes.length <= 2) {
+        r.chatStrikes = Math.max(0, r.chatStrikes - 1);
+      }
+    }
+
     const roomObj = rooms.get(client.room);
     if (roomObj) {
       const senderName = publicName(client);
@@ -999,18 +1188,65 @@ function handleTextMessage(client, text) {
 }
 
 // Decrypted binary relay:
-// Incoming: [kind(1: 1=video, 2=audio, 3=file, 4=screen), ...payload]
+// Incoming: [kind(1: 1=video, 2=audio, 3=file, 4=screen, 5=file-chunk), ...payload]
 // Outgoing: [kind(1), peerIdLen(1), ...peerIdBytes, ...payload] (re-encrypted per recipient)
 function handleBinaryMessage(client, data) {
   client.markAlive();
   if (!client.room || data.length < 2) return;
+  const kind = data[0];
+  if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4 && kind !== 5) return;
+  if (kind === 5 && data.length >= 3 && (data[1] === FILE_CHUNK_END || data[1] === FILE_CHUNK_CANCEL)) {
+    client.rate.activeChunkTransferAt = 0;
+  }
+
   const roomObj = rooms.get(client.room);
   if (!roomObj || roomObj.members.size <= 1) return;
 
-  const kind = data[0];
-  if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4) return;
   // Never leak video, audio, or screen while an admin is in stealth mode
   if (client.hidden && (kind === 1 || kind === 2 || kind === 4)) return;
+
+  const now = Date.now();
+  if (kind === 3) {
+    if (data.length > MAX_DIRECT_FILE_PACKET_BYTES) {
+      sendRateLimitNotice(client, 'file', 'Large files must use optimized chunked transfer.', 1000);
+      return;
+    }
+    if (!client.isAdmin) {
+      const fileCheck = consumeRateSlot(client.rate.fileStartTimes, now, FILE_START_WINDOW_MS, FILE_MAX_STARTS_PER_WINDOW);
+      if (!fileCheck.allowed) {
+        sendRateLimitNotice(client, 'file', `Too many files sent quickly. Wait ${Math.ceil(fileCheck.retryAfterMs / 1000)}s.`, fileCheck.retryAfterMs);
+        return;
+      }
+    }
+  } else if (kind === 5) {
+    if (data.length < 3 || data.length > MAX_FILE_CHUNK_PACKET_BYTES) {
+      return;
+    }
+    const sub = data[1];
+    if (sub !== FILE_CHUNK_START && sub !== FILE_CHUNK_DATA && sub !== FILE_CHUNK_END && sub !== FILE_CHUNK_CANCEL) {
+      return;
+    }
+    if (sub === FILE_CHUNK_START) {
+      if (client.rate.activeChunkTransferAt && (now - client.rate.activeChunkTransferAt) < 60000) {
+        sendRateLimitNotice(client, 'file', 'Wait for your current large file transfer to finish before starting another.', 2000);
+        return;
+      }
+      if (!client.isAdmin) {
+        const fileCheck = consumeRateSlot(client.rate.fileStartTimes, now, FILE_START_WINDOW_MS, FILE_MAX_STARTS_PER_WINDOW);
+        if (!fileCheck.allowed) {
+          sendRateLimitNotice(client, 'file', `Too many files sent quickly. Wait ${Math.ceil(fileCheck.retryAfterMs / 1000)}s.`, fileCheck.retryAfterMs);
+          return;
+        }
+      }
+      client.rate.activeChunkTransferAt = now;
+    } else if (sub === FILE_CHUNK_DATA) {
+      const chunkCheck = consumeRateSlot(client.rate.fileChunkTimes, now, FILE_CHUNK_WINDOW_MS, FILE_MAX_CHUNKS_PER_SEC);
+      if (!chunkCheck.allowed) return;
+      client.rate.activeChunkTransferAt = now;
+    } else if (sub === FILE_CHUNK_END || sub === FILE_CHUNK_CANCEL) {
+      client.rate.activeChunkTransferAt = 0;
+    }
+  }
 
   const idBuf = Buffer.from(client.id, 'ascii');
   const out = Buffer.allocUnsafe(2 + idBuf.length + (data.length - 1));

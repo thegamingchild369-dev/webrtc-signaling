@@ -86,6 +86,30 @@ function saveLatestVersion(versionStr) {
 
 let latestClientVersion = loadSavedVersion();
 
+function pingConnectedClientsOfUpdate(sourceClient, prevVersion = null) {
+  if (!latestClientVersion) return 0;
+  let pinged = 0;
+  for (const other of clients) {
+    if (other === sourceClient || other.closed || !other.cryptoReady) continue;
+    const otherVer = other.appVersion || null;
+    const isOutdated = !otherVer || compareVersions(otherVer, latestClientVersion) < 0;
+    if (!isOutdated) continue;
+    other.sendJSON({
+      type: 'version-status',
+      status: 'outdated',
+      clientVersion: otherVer,
+      latestVersion: latestClientVersion,
+      previousVersion: prevVersion,
+      liveUpdate: true
+    });
+    pinged++;
+  }
+  if (pinged > 0) {
+    console.log(`[Version] Pinged ${pinged} connected device(s) about update to v${latestClientVersion}`);
+  }
+  return pinged;
+}
+
 // All authenticated clients, session lookups & active rooms
 const clients = new Set();
 // Lookup by opaque session ID (for both WS & HTTP encrypted close beacons)
@@ -326,6 +350,7 @@ function createWsClient(socket) {
     name: 'User',
     room: null,
     appVersion: null,
+    screenSharing: false,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -384,6 +409,7 @@ function createHttpClient(sessionCrypto) {
     name: 'User',
     room: null,
     appVersion: null,
+    screenSharing: false,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -608,6 +634,7 @@ function leaveRoom(client) {
   const roomObj = rooms.get(roomName);
   client.room = null;
   client.hidden = false;
+  client.screenSharing = false;
   client.trolls.clear();
   if (roomObj) {
     roomObj.members.delete(client);
@@ -677,7 +704,11 @@ function joinRoom(client, rawRoom, rawName, rawCover) {
   const peers = [];
   for (const other of members) {
     if (!other.hidden) {
-      peers.push({ peerId: other.id, name: publicName(other) });
+      peers.push({
+        peerId: other.id,
+        name: publicName(other),
+        screenSharing: Boolean(other.screenSharing)
+      });
     }
     if (!client.hidden) {
       other.sendJSON({
@@ -742,6 +773,7 @@ function handleTextMessage(client, text) {
         clientVersion: clientVer,
         latestVersion: latestClientVersion
       });
+      pingConnectedClientsOfUpdate(client, null);
       return;
     }
 
@@ -757,18 +789,7 @@ function handleTextMessage(client, text) {
         clientVersion: clientVer,
         latestVersion: latestClientVersion
       });
-      // Notify any already-connected clients running an older version
-      for (const other of clients) {
-        if (other === client) continue;
-        if (!other.appVersion || compareVersions(other.appVersion, latestClientVersion) < 0) {
-          other.sendJSON({
-            type: 'version-status',
-            status: 'outdated',
-            clientVersion: other.appVersion || null,
-            latestVersion: latestClientVersion
-          });
-        }
-      }
+      pingConnectedClientsOfUpdate(client, prevVersion);
     } else if (cmp === 0) {
       client.sendJSON({
         type: 'version-status',
@@ -848,6 +869,7 @@ function handleTextMessage(client, text) {
       broadcastRoomList();
     } else if (!wantVisible && !client.hidden) {
       client.hidden = true;
+      client.screenSharing = false;
       for (const other of roomObj.members) {
         if (other !== client) {
           other.sendJSON({ type: 'peer-left', peerId: client.id });
@@ -934,10 +956,27 @@ function handleTextMessage(client, text) {
       for (const member of Array.from(roomObj.members)) {
         member.room = null;
         member.hidden = false;
+        member.screenSharing = false;
         member.sendJSON({ type: 'kicked', reason: `Room "${msg.room}" was closed by admin.` });
       }
       rooms.delete(String(msg.room));
       broadcastRoomList();
+    }
+  } else if (msg.type === 'screen-state' && client.room) {
+    const active = Boolean(msg.active) && !client.hidden;
+    if (client.screenSharing === active) return;
+    client.screenSharing = active;
+    const roomObj = rooms.get(client.room);
+    if (roomObj) {
+      for (const other of roomObj.members) {
+        if (other !== client) {
+          other.sendJSON({
+            type: 'peer-screen',
+            peerId: client.id,
+            active
+          });
+        }
+      }
     }
   } else if (msg.type === 'chat' && client.room) {
     const clean = String(msg.text || '').trim().slice(0, 1000);
@@ -960,7 +999,7 @@ function handleTextMessage(client, text) {
 }
 
 // Decrypted binary relay:
-// Incoming: [kind(1: 1=video, 2=audio, 3=file), ...payload]
+// Incoming: [kind(1: 1=video, 2=audio, 3=file, 4=screen), ...payload]
 // Outgoing: [kind(1), peerIdLen(1), ...peerIdBytes, ...payload] (re-encrypted per recipient)
 function handleBinaryMessage(client, data) {
   client.markAlive();
@@ -969,9 +1008,9 @@ function handleBinaryMessage(client, data) {
   if (!roomObj || roomObj.members.size <= 1) return;
 
   const kind = data[0];
-  if (kind !== 1 && kind !== 2 && kind !== 3) return;
-  // Never leak video or audio while an admin is in stealth mode
-  if (client.hidden && (kind === 1 || kind === 2)) return;
+  if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4) return;
+  // Never leak video, audio, or screen while an admin is in stealth mode
+  if (client.hidden && (kind === 1 || kind === 2 || kind === 4)) return;
 
   const idBuf = Buffer.from(client.id, 'ascii');
   const out = Buffer.allocUnsafe(2 + idBuf.length + (data.length - 1));
@@ -980,10 +1019,10 @@ function handleBinaryMessage(client, data) {
   idBuf.copy(out, 2);
   data.copy(out, 2 + idBuf.length, 1);
 
-  const isVideo = kind === 1;
+  const isDroppable = kind === 1 || kind === 4;
   for (const other of roomObj.members) {
     if (other !== client) {
-      other.sendBinary(out, isVideo);
+      other.sendBinary(out, isDroppable);
     }
   }
 }

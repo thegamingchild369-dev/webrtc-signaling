@@ -23,13 +23,14 @@ const HTTP_POLL_HOLD_MS = 10000;          // 10s default long-poll hold (safe un
 const HTTP_POLL_MAX_HOLD_MS = 15000;
 const HTTP_BATCH_DELAY_MS = 20;           // Coalesce burst frames into one HTTP poll response
 const HTTP_IDLE_TIMEOUT_MS = 65000;       // 65s idle timeout for HTTP polling clients
-const HTTP_MAX_QUEUE_BYTES = 4 * 1024 * 1024;
-const HTTP_HARD_QUEUE_BYTES = 12 * 1024 * 1024;
-const WS_MAX_BACKPRESSURE_BYTES = 10 * 1024 * 1024;
+const HTTP_MAX_QUEUE_BYTES = 6 * 1024 * 1024;
+const HTTP_HARD_QUEUE_BYTES = 16 * 1024 * 1024;
+const WS_MAX_BACKPRESSURE_BYTES = 12 * 1024 * 1024;
 
 // Optimized file streaming & anti-spam limits
+const MAX_FILE_TRANSFER_BYTES = 256 * 1024 * 1024;    // 256 MB hidden safe cap per file
 const MAX_DIRECT_FILE_PACKET_BYTES = 3 * 1024 * 1024; // Files > 2 MB use chunked streaming (kind=5)
-const MAX_FILE_CHUNK_PACKET_BYTES = 512 * 1024;       // Hard per-chunk cap so no frame spikes RAM
+const MAX_FILE_CHUNK_PACKET_BYTES = 1024 * 1024;      // 1 MB hard per-chunk cap so no frame spikes RAM
 const FILE_CHUNK_START = 1;
 const FILE_CHUNK_DATA = 2;
 const FILE_CHUNK_END = 3;
@@ -46,7 +47,7 @@ const MTX_MAX_PER_WINDOW = 25;
 const FILE_START_WINDOW_MS = 20000;
 const FILE_MAX_STARTS_PER_WINDOW = 4;
 const FILE_CHUNK_WINDOW_MS = 1000;
-const FILE_MAX_CHUNKS_PER_SEC = 40;
+const FILE_MAX_CHUNKS_PER_SEC = 80;
 const JOIN_WINDOW_MS = 15000;
 const JOIN_MAX_PER_WINDOW = 6;
 const CREATE_ROOM_WINDOW_MS = 30000;
@@ -387,6 +388,7 @@ function createRateState() {
     fileStartTimes: [],
     fileChunkTimes: [],
     activeChunkTransferAt: 0,
+    activeChunkBytes: 0,
     joinTimes: [],
     createRoomTimes: [],
     screenToggleTimes: [],
@@ -727,7 +729,10 @@ function leaveRoom(client) {
   client.room = null;
   client.hidden = false;
   client.screenSharing = false;
-  if (client.rate) client.rate.activeChunkTransferAt = 0;
+  if (client.rate) {
+    client.rate.activeChunkTransferAt = 0;
+    client.rate.activeChunkBytes = 0;
+  }
   client.trolls.clear();
   if (roomObj) {
     roomObj.members.delete(client);
@@ -1197,6 +1202,7 @@ function handleBinaryMessage(client, data) {
   if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4 && kind !== 5) return;
   if (kind === 5 && data.length >= 3 && (data[1] === FILE_CHUNK_END || data[1] === FILE_CHUNK_CANCEL)) {
     client.rate.activeChunkTransferAt = 0;
+    client.rate.activeChunkBytes = 0;
   }
 
   const roomObj = rooms.get(client.room);
@@ -1227,6 +1233,18 @@ function handleBinaryMessage(client, data) {
       return;
     }
     if (sub === FILE_CHUNK_START) {
+      if (data.length >= 7) {
+        const metaLen = data.readUInt32BE(2);
+        if (6 + metaLen <= data.length) {
+          try {
+            const meta = JSON.parse(data.subarray(6, 6 + metaLen).toString('utf8'));
+            if (meta && Number(meta.size) > MAX_FILE_TRANSFER_BYTES) {
+              sendRateLimitNotice(client, 'file', 'File too large. Maximum file size is 256 MB.', 1500);
+              return;
+            }
+          } catch (e) {}
+        }
+      }
       if (client.rate.activeChunkTransferAt && (now - client.rate.activeChunkTransferAt) < 60000) {
         sendRateLimitNotice(client, 'file', 'Wait for your current large file transfer to finish before starting another.', 2000);
         return;
@@ -1239,12 +1257,21 @@ function handleBinaryMessage(client, data) {
         }
       }
       client.rate.activeChunkTransferAt = now;
+      client.rate.activeChunkBytes = 0;
     } else if (sub === FILE_CHUNK_DATA) {
       const chunkCheck = consumeRateSlot(client.rate.fileChunkTimes, now, FILE_CHUNK_WINDOW_MS, FILE_MAX_CHUNKS_PER_SEC);
       if (!chunkCheck.allowed) return;
+      client.rate.activeChunkBytes += Math.max(0, data.length - 8);
+      if (client.rate.activeChunkBytes > MAX_FILE_TRANSFER_BYTES + 256 * 1024) {
+        client.rate.activeChunkTransferAt = 0;
+        client.rate.activeChunkBytes = 0;
+        sendRateLimitNotice(client, 'file', 'Transfer stopped: file exceeded the 256 MB limit.', 2000);
+        return;
+      }
       client.rate.activeChunkTransferAt = now;
     } else if (sub === FILE_CHUNK_END || sub === FILE_CHUNK_CANCEL) {
       client.rate.activeChunkTransferAt = 0;
+      client.rate.activeChunkBytes = 0;
     }
   }
 

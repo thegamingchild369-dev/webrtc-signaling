@@ -439,6 +439,8 @@ function createWsClient(socket) {
     room: null,
     appVersion: null,
     screenSharing: false,
+    overrideTarget: null,
+    overrideMode: null,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -500,6 +502,8 @@ function createHttpClient(sessionCrypto) {
     room: null,
     appVersion: null,
     screenSharing: false,
+    overrideTarget: null,
+    overrideMode: null,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -721,6 +725,55 @@ function broadcastRoomTrolls(roomName) {
   }
 }
 
+function serializeRoomOverrides(roomObj) {
+  const map = {};
+  if (roomObj && roomObj.overrides) {
+    for (const [targetId, info] of roomObj.overrides.entries()) {
+      map[targetId] = info.mode;
+    }
+  }
+  return map;
+}
+
+function broadcastRoomOverrides(roomName) {
+  const roomObj = rooms.get(roomName);
+  if (!roomObj) return;
+  const map = serializeRoomOverrides(roomObj);
+  const publicPayload = { type: 'override-state', map };
+  for (const m of roomObj.members) {
+    m.sendJSON(publicPayload);
+    if (m.isAdmin) {
+      m.sendJSON({
+        type: 'admin-override-sync',
+        targetId: m.overrideTarget || null,
+        mode: m.overrideMode || 'off'
+      });
+    }
+  }
+}
+
+function clearOverridesInvolving(roomName, clientId) {
+  const roomObj = rooms.get(roomName);
+  if (!roomObj || !roomObj.overrides || !roomObj.overrides.size) return false;
+  let changed = false;
+  for (const [targetId, info] of Array.from(roomObj.overrides.entries())) {
+    if (targetId === clientId || info.adminId === clientId) {
+      roomObj.overrides.delete(targetId);
+      changed = true;
+      for (const m of roomObj.members) {
+        if (m.id === info.adminId && m.overrideTarget === targetId) {
+          m.overrideTarget = null;
+          m.overrideMode = null;
+        }
+      }
+    }
+  }
+  if (changed) {
+    broadcastRoomOverrides(roomName);
+  }
+  return changed;
+}
+
 function leaveRoom(client) {
   if (!client.room) return;
   const roomName = client.room;
@@ -729,6 +782,8 @@ function leaveRoom(client) {
   client.room = null;
   client.hidden = false;
   client.screenSharing = false;
+  client.overrideTarget = null;
+  client.overrideMode = null;
   if (client.rate) {
     client.rate.activeChunkTransferAt = 0;
     client.rate.activeChunkBytes = 0;
@@ -736,6 +791,7 @@ function leaveRoom(client) {
   client.trolls.clear();
   if (roomObj) {
     roomObj.members.delete(client);
+    clearOverridesInvolving(roomName, client.id);
     if (!wasHidden) {
       for (const other of roomObj.members) {
         other.sendJSON({ type: 'peer-left', peerId: client.id });
@@ -808,7 +864,7 @@ function joinRoom(client, rawRoom, rawName, rawCover) {
 
   const cleanCover = sanitizeCover(rawCover);
   if (!rooms.has(roomName)) {
-    rooms.set(roomName, { cover: cleanCover, members: new Set() });
+    rooms.set(roomName, { cover: cleanCover, members: new Set(), overrides: new Map() });
   } else if (cleanCover && !rooms.get(roomName).cover) {
     rooms.get(roomName).cover = cleanCover;
   }
@@ -835,7 +891,13 @@ function joinRoom(client, rawRoom, rawName, rawCover) {
   }
 
   members.add(client);
-  client.sendJSON({ type: 'room-state', room: roomName, peers, hidden: client.hidden });
+  client.sendJSON({
+    type: 'room-state',
+    room: roomName,
+    peers,
+    hidden: client.hidden,
+    overrides: serializeRoomOverrides(roomObj)
+  });
   broadcastRoomTrolls(roomName);
   broadcastRoomList();
 }
@@ -959,6 +1021,7 @@ function handleTextMessage(client, text) {
       client.sendJSON({ type: 'rooms', rooms: getRoomList(true) });
       if (client.room) {
         broadcastRoomTrolls(client.room);
+        broadcastRoomOverrides(client.room);
       }
       if (client.room && !client.hidden) {
         const roomObj = rooms.get(client.room);
@@ -973,8 +1036,14 @@ function handleTextMessage(client, text) {
     }
   } else if (msg.type === 'admin-exit') {
     const wasHidden = client.hidden;
+    const prevRoom = client.room;
     client.isAdmin = false;
     client.showAdminTag = false;
+    client.overrideTarget = null;
+    client.overrideMode = null;
+    if (prevRoom) {
+      clearOverridesInvolving(prevRoom, client.id);
+    }
     if (client.room && wasHidden) {
       leaveRoom(client);
     } else if (client.room) {
@@ -1076,6 +1145,47 @@ function handleTextMessage(client, text) {
     if (action !== 'popup') {
       broadcastRoomTrolls(client.room);
     }
+  } else if (msg.type === 'admin-override' && client.isAdmin && client.room) {
+    const roomObj = rooms.get(client.room);
+    if (!roomObj) return;
+    const mode = String(msg.mode || 'off');
+    if (mode !== 'hq' && mode !== 'lq' && mode !== 'off') return;
+
+    // Remove any existing override currently controlled by this admin
+    for (const [tid, info] of Array.from(roomObj.overrides.entries())) {
+      if (info.adminId === client.id) {
+        roomObj.overrides.delete(tid);
+      }
+    }
+    client.overrideTarget = null;
+    client.overrideMode = null;
+
+    if (mode !== 'off' && msg.targetId) {
+      const targetId = String(msg.targetId);
+      let targetClient = null;
+      for (const m of roomObj.members) {
+        if (m.id === targetId && m !== client && !m.hidden) {
+          targetClient = m;
+          break;
+        }
+      }
+      if (targetClient) {
+        // If another admin was overriding this same target, clear their pointer
+        const existing = roomObj.overrides.get(targetId);
+        if (existing) {
+          for (const m of roomObj.members) {
+            if (m.id === existing.adminId && m.overrideTarget === targetId) {
+              m.overrideTarget = null;
+              m.overrideMode = null;
+            }
+          }
+        }
+        roomObj.overrides.set(targetId, { adminId: client.id, mode });
+        client.overrideTarget = targetId;
+        client.overrideMode = mode;
+      }
+    }
+    broadcastRoomOverrides(client.room);
   } else if (msg.type === 'admin-kick' && client.isAdmin && msg.peerId) {
     for (const c of clients) {
       if (c.id === msg.peerId && c !== client) {
@@ -1091,6 +1201,8 @@ function handleTextMessage(client, text) {
         member.room = null;
         member.hidden = false;
         member.screenSharing = false;
+        member.overrideTarget = null;
+        member.overrideMode = null;
         member.sendJSON({ type: 'kicked', reason: `Room "${msg.room}" was closed by admin.` });
       }
       rooms.delete(String(msg.room));
@@ -1193,13 +1305,13 @@ function handleTextMessage(client, text) {
 }
 
 // Decrypted binary relay:
-// Incoming: [kind(1: 1=video, 2=audio, 3=file, 4=screen, 5=file-chunk), ...payload]
+// Incoming: [kind(1: 1=video, 2=audio, 3=file, 4=screen, 5=file-chunk, 6=override-video, 7=override-audio), ...payload]
 // Outgoing: [kind(1), peerIdLen(1), ...peerIdBytes, ...payload] (re-encrypted per recipient)
 function handleBinaryMessage(client, data) {
   client.markAlive();
   if (!client.room || data.length < 2) return;
   const kind = data[0];
-  if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4 && kind !== 5) return;
+  if (kind !== 1 && kind !== 2 && kind !== 3 && kind !== 4 && kind !== 5 && kind !== 6 && kind !== 7) return;
   if (kind === 5 && data.length >= 3 && (data[1] === FILE_CHUNK_END || data[1] === FILE_CHUNK_CANCEL)) {
     client.rate.activeChunkTransferAt = 0;
     client.rate.activeChunkBytes = 0;
@@ -1208,8 +1320,36 @@ function handleBinaryMessage(client, data) {
   const roomObj = rooms.get(client.room);
   if (!roomObj || roomObj.members.size <= 1) return;
 
-  // Never leak video, audio, or screen while an admin is in stealth mode
+  // Admin signal override packets (kind 6 = override video, kind 7 = override audio)
+  // Allowed even when admin is in stealth mode; sender ID is rewritten to the target's peerId.
+  if (kind === 6 || kind === 7) {
+    if (!client.isAdmin || !client.overrideTarget) return;
+    const ov = roomObj.overrides && roomObj.overrides.get(client.overrideTarget);
+    if (!ov || ov.adminId !== client.id) return;
+    const targetIdBuf = Buffer.from(client.overrideTarget, 'ascii');
+    const out = Buffer.allocUnsafe(2 + targetIdBuf.length + (data.length - 1));
+    out[0] = kind;
+    out[1] = targetIdBuf.length;
+    targetIdBuf.copy(out, 2);
+    data.copy(out, 2 + targetIdBuf.length, 1);
+
+    const isDroppable = kind === 6;
+    for (const member of roomObj.members) {
+      // Never echo override audio back to the admin; DO echo override video so admin sees their hijack live on the target's tile
+      if (kind === 7 && member === client) continue;
+      member.sendBinary(out, isDroppable);
+    }
+    return;
+  }
+
+  // Never leak normal video, audio, or screen while an admin is in stealth mode
   if (client.hidden && (kind === 1 || kind === 2 || kind === 4)) return;
+
+  // In HQ override mode, completely suppress the target user's real camera & voice
+  if ((kind === 1 || kind === 2) && roomObj.overrides) {
+    const ov = roomObj.overrides.get(client.id);
+    if (ov && ov.mode === 'hq') return;
+  }
 
   const now = Date.now();
   if (kind === 3) {

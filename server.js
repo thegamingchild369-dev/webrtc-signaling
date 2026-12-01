@@ -3,6 +3,8 @@
 // with masked handshakes, randomized packet padding, and neutral endpoints.
 const http = require('http');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGIN || '*')
@@ -30,6 +32,59 @@ const INNER_CHAFF = 3;
 const INNER_BATCH = 4;
 
 const KDF_INFO = Buffer.from('sync-v2-session', 'utf8');
+const VERSION_FILE = path.join(__dirname, '.latest-version.json');
+
+// ================= AUTO-TRACKED CLIENT VERSION =================
+function normalizeVersion(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const cleaned = String(raw).trim().replace(/^v/i, '');
+  if (!cleaned || cleaned.length > 32) return null;
+  if (!/^\d+(?:\.\d+){0,3}$/.test(cleaned)) return null;
+  const parts = cleaned.split('.').map((p) => Number(p));
+  if (parts.some((n) => !Number.isSafeInteger(n) || n < 0 || n > 99999999)) {
+    return null;
+  }
+  return { raw: cleaned, parts };
+}
+
+function compareVersions(aRaw, bRaw) {
+  const a = normalizeVersion(aRaw);
+  const b = normalizeVersion(bRaw);
+  if (!a || !b) return 0;
+  const len = Math.max(a.parts.length, b.parts.length);
+  for (let i = 0; i < len; i++) {
+    const av = a.parts[i] || 0;
+    const bv = b.parts[i] || 0;
+    if (av > bv) return 1;
+    if (av < bv) return -1;
+  }
+  return 0;
+}
+
+function loadSavedVersion() {
+  try {
+    if (!fs.existsSync(VERSION_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
+    const norm = normalizeVersion(parsed && parsed.version);
+    return norm ? norm.raw : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveLatestVersion(versionStr) {
+  try {
+    fs.writeFileSync(
+      VERSION_FILE,
+      JSON.stringify({ version: versionStr, updatedAt: new Date().toISOString() }, null, 2),
+      'utf8'
+    );
+  } catch (e) {
+    // Ignore filesystem errors on ephemeral/read-only hosts; in-memory tracking still works
+  }
+}
+
+let latestClientVersion = loadSavedVersion();
 
 // All authenticated clients, session lookups & active rooms
 const clients = new Set();
@@ -270,6 +325,7 @@ function createWsClient(socket) {
     handshakeTimer: null,
     name: 'User',
     room: null,
+    appVersion: null,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -327,6 +383,7 @@ function createHttpClient(sessionCrypto) {
     cryptoReady: true,
     name: 'User',
     room: null,
+    appVersion: null,
     isAdmin: false,
     showAdminTag: false,
     hidden: false,
@@ -655,6 +712,78 @@ function handleTextMessage(client, text) {
   }
   if (msg.type === 'close') {
     disconnectClient(client);
+    return;
+  }
+
+  if (msg.type === 'version-check') {
+    const norm = normalizeVersion(msg.version);
+    if (!norm) {
+      if (latestClientVersion) {
+        client.sendJSON({
+          type: 'version-status',
+          status: 'outdated',
+          clientVersion: null,
+          latestVersion: latestClientVersion
+        });
+      }
+      return;
+    }
+
+    const clientVer = norm.raw;
+    client.appVersion = clientVer;
+
+    if (!latestClientVersion) {
+      latestClientVersion = clientVer;
+      saveLatestVersion(latestClientVersion);
+      console.log(`[Version] Initial highest client version logged: v${latestClientVersion}`);
+      client.sendJSON({
+        type: 'version-status',
+        status: 'latest',
+        clientVersion: clientVer,
+        latestVersion: latestClientVersion
+      });
+      return;
+    }
+
+    const cmp = compareVersions(clientVer, latestClientVersion);
+    if (cmp > 0) {
+      const prevVersion = latestClientVersion;
+      latestClientVersion = clientVer;
+      saveLatestVersion(latestClientVersion);
+      console.log(`[Version] New highest client version logged: v${latestClientVersion} (was v${prevVersion})`);
+      client.sendJSON({
+        type: 'version-status',
+        status: 'latest',
+        clientVersion: clientVer,
+        latestVersion: latestClientVersion
+      });
+      // Notify any already-connected clients running an older version
+      for (const other of clients) {
+        if (other === client) continue;
+        if (!other.appVersion || compareVersions(other.appVersion, latestClientVersion) < 0) {
+          other.sendJSON({
+            type: 'version-status',
+            status: 'outdated',
+            clientVersion: other.appVersion || null,
+            latestVersion: latestClientVersion
+          });
+        }
+      }
+    } else if (cmp === 0) {
+      client.sendJSON({
+        type: 'version-status',
+        status: 'latest',
+        clientVersion: clientVer,
+        latestVersion: latestClientVersion
+      });
+    } else {
+      client.sendJSON({
+        type: 'version-status',
+        status: 'outdated',
+        clientVersion: clientVer,
+        latestVersion: latestClientVersion
+      });
+    }
     return;
   }
 
@@ -1314,4 +1443,7 @@ process.on('unhandledRejection', (err) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Encrypted relay server listening on port ${PORT}`);
+  if (latestClientVersion) {
+    console.log(`[Version] Loaded saved highest client version: v${latestClientVersion}`);
+  }
 });

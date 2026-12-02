@@ -1534,14 +1534,19 @@ const server = http.createServer((req, res) => {
   }
 
   // Neutral status endpoint (also handles Render's / and /health checks without leaking app details)
-  if (req.method === 'GET' && (parsed.pathname === '/' || parsed.pathname === '/health' || parsed.pathname === '/api/health' || parsed.pathname === '/v1/status')) {
+  const isRootGetSync = req.method === 'GET' && parsed.pathname === '/' && parsed.searchParams.has('d');
+  if (req.method === 'GET' && !isRootGetSync && (parsed.pathname === '/' || parsed.pathname === '/health' || parsed.pathname === '/api/health' || parsed.pathname === '/v1/status')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end('{"ok":true,"v":2,"m":2}');
     return;
   }
 
-  // ---- Encrypted HTTPS Fallback Endpoints (supports both POST and compact GET ?d=<base64url> for strict proxies) ----
-  if ((req.method === 'POST' || req.method === 'GET') && parsed.pathname === '/v1/sync') {
+  // ---- Encrypted HTTPS Fallback Endpoints (supports /v1/sync and root /, via POST or compact GET ?d=<base64url>) ----
+  if (
+    ((req.method === 'POST' || req.method === 'GET') && parsed.pathname === '/v1/sync')
+    || (req.method === 'POST' && parsed.pathname === '/')
+    || isRootGetSync
+  ) {
     const useJson = req.method === 'GET'
       || parsed.searchParams.get('f') === 'j'
       || !String(req.headers['content-type'] || '').toLowerCase().includes('application/octet-stream');

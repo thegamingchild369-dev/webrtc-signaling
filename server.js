@@ -213,14 +213,12 @@ function deriveSessionCrypto(sharedSecret, clientNonce, serverNonce) {
 
 function computePadLength(innerType, payloadLen) {
   if (innerType === INNER_JSON || innerType === INNER_CHAFF) {
-    const rem = (3 + payloadLen) % 128;
-    const align = rem === 0 ? 0 : (128 - rem);
-    return align + randomInt(32, 191);
+    return randomInt(8, 24);
   }
   if (innerType === INNER_BATCH) {
-    return randomInt(32, 223);
+    return randomInt(8, 24);
   }
-  return randomInt(32, 287);
+  return randomInt(8, 32);
 }
 
 function encryptEnvelope(sessionCrypto, innerType, payloadBuf) {
@@ -304,7 +302,7 @@ function processClientHandshake(buf) {
 
 // Build WS ServerHello: [serverNonce(16) || maskedServerPub(65) || maskedPadLen(1) || randomPad]
 function buildWsServerHello(serverNonce, serverPubRaw) {
-  const padLen = randomInt(24, 87);
+  const padLen = randomInt(4, 12);
   const maskS = deriveMask(serverNonce, 'hs-s', 66);
   const out = Buffer.allocUnsafe(16 + 65 + 1 + padLen);
   serverNonce.copy(out, 0);
@@ -318,7 +316,7 @@ function buildWsServerHello(serverNonce, serverPubRaw) {
 
 // Build HTTP Sync ServerHello: [serverNonce(16) || maskedServerPub(65) || maskedInitLen(4) || encInit || randomPad]
 function buildHttpServerHello(serverNonce, serverPubRaw, encInit) {
-  const padLen = randomInt(24, 87);
+  const padLen = randomInt(4, 12);
   const maskS = deriveMask(serverNonce, 'hs-s', 69);
   const lenBuf = Buffer.allocUnsafe(4);
   lenBuf.writeUInt32BE(encInit.length, 0);
@@ -1337,7 +1335,7 @@ function handleBinaryMessage(client, data) {
 
     const isDroppable = kind === 6;
     for (const member of roomObj.members) {
-      // Never echo override audio back to the admin; DO echo override video so admin sees their hijack live on the target's tile
+      // Never echo override audio back to the admin; DO echo override video so admin sees their override feed live on the target's tile
       if (kind === 7 && member === client) continue;
       member.sendBinary(out, isDroppable);
     }
@@ -1542,13 +1540,23 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // ---- Encrypted HTTPS Fallback Endpoints (supports CORS-simple text/plain Base64 & JSON + raw binary) ----
-  if (req.method === 'POST' && parsed.pathname === '/v1/sync') {
-    const useJson = parsed.searchParams.get('f') === 'j'
+  // ---- Encrypted HTTPS Fallback Endpoints (supports both POST and compact GET ?d=<base64url> for strict proxies) ----
+  if ((req.method === 'POST' || req.method === 'GET') && parsed.pathname === '/v1/sync') {
+    const useJson = req.method === 'GET'
+      || parsed.searchParams.get('f') === 'j'
       || !String(req.headers['content-type'] || '').toLowerCase().includes('application/octet-stream');
-    readRequestBody(req, MAX_HANDSHAKE_BYTES)
-      .then((rawBuf) => {
-        const buf = decodeHttpPayload(req, rawBuf);
+    const getHandshakeBuf = req.method === 'GET'
+      ? new Promise((resolve, reject) => {
+          const dParam = String(parsed.searchParams.get('d') || '');
+          if (!dParam || dParam.length > MAX_HANDSHAKE_BYTES * 2) {
+            return reject(Object.assign(new Error('Invalid handshake'), { statusCode: 400 }));
+          }
+          resolve(Buffer.from(dParam.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
+        })
+      : readRequestBody(req, MAX_HANDSHAKE_BYTES).then((rawBuf) => decodeHttpPayload(req, rawBuf));
+
+    getHandshakeBuf
+      .then((buf) => {
         const hs = processClientHandshake(buf);
         if (!hs) {
           res.writeHead(400, { 'Content-Type': 'text/plain' });
@@ -1560,13 +1568,15 @@ const server = http.createServer((req, res) => {
         sessionsById.set(client.sessionId, client);
         httpClients.set(client.sessionId, client);
 
+        // Keep initial handshake response tiny (~50 bytes); deliver room list + covers on the first poll
         const initPayload = Buffer.from(JSON.stringify({
           peerId: client.id,
-          sid: client.sessionId,
-          rooms: getRoomList()
+          sid: client.sessionId
         }), 'utf8');
         const encInit = encryptEnvelope(client.crypto, INNER_JSON, initPayload);
         const body = buildHttpServerHello(hs.serverNonce, hs.serverPubRaw, encInit);
+        client.sendJSON({ type: 'rooms', rooms: getRoomList() });
+
         if (useJson) {
           const jsonBody = Buffer.from(JSON.stringify({ d: body.toString('base64') }), 'utf8');
           res.writeHead(200, {
@@ -1753,7 +1763,10 @@ server.on('upgrade', (req, socket, head) => {
         client.sendJSON({
           type: 'welcome',
           peerId: client.id,
-          sid: client.sessionId,
+          sid: client.sessionId
+        });
+        client.sendJSON({
+          type: 'rooms',
           rooms: getRoomList()
         });
       } catch (e) {

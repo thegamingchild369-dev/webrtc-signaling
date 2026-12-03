@@ -12,6 +12,7 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGIN || '*')
   .map((s) => s.trim())
   .filter(Boolean);
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin5923';
+const SUPERADMIN_PASSWORD = process.env.SUPERADMIN_PASSWORD || 'superadmin5923';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MB limit (covers 8 MB files + Base64 overhead)
 const MAX_HANDSHAKE_BYTES = 1024;
@@ -442,6 +443,7 @@ function createWsClient(socket) {
     overrideTarget: null,
     overrideMode: null,
     isAdmin: false,
+    isSuperAdmin: false,
     showAdminTag: false,
     hidden: false,
     trolls: new Set(),
@@ -505,6 +507,7 @@ function createHttpClient(sessionCrypto) {
     overrideTarget: null,
     overrideMode: null,
     isAdmin: false,
+    isSuperAdmin: false,
     showAdminTag: false,
     hidden: false,
     trolls: new Set(),
@@ -679,7 +682,8 @@ function sanitizeCover(rawCover) {
 }
 
 function publicName(client) {
-  return client.isAdmin && client.showAdminTag ? `${client.name} (admin)` : client.name;
+  if (!client.isAdmin || !client.showAdminTag) return client.name;
+  return client.isSuperAdmin ? `${client.name} (superadmin)` : `${client.name} (admin)`;
 }
 
 function getRoomList(forAdmin = false) {
@@ -1006,17 +1010,20 @@ function handleTextMessage(client, text) {
       sendRateLimitNotice(client, 'admin', 'Too many failed admin attempts. Try again in a minute.', ADMIN_AUTH_WINDOW_MS);
       return;
     }
-    const ok = String(msg.password || '').trim() === ADMIN_PASSWORD;
+    const pw = String(msg.password || '').trim();
+    const isSuper = pw === SUPERADMIN_PASSWORD;
+    const ok = isSuper || pw === ADMIN_PASSWORD;
     if (!ok) {
       client.rate.adminFailTimes.push(now);
     } else {
       client.rate.adminFailTimes.length = 0;
     }
     client.isAdmin = ok;
+    client.isSuperAdmin = isSuper;
     if (ok) {
       client.showAdminTag = msg.showAdminTag === true;
     }
-    client.sendJSON({ type: 'admin-auth', ok });
+    client.sendJSON({ type: 'admin-auth', ok, superAdmin: isSuper });
     if (ok) {
       client.sendJSON({ type: 'rooms', rooms: getRoomList(true) });
       if (client.room) {
@@ -1038,6 +1045,7 @@ function handleTextMessage(client, text) {
     const wasHidden = client.hidden;
     const prevRoom = client.room;
     client.isAdmin = false;
+    client.isSuperAdmin = false;
     client.showAdminTag = false;
     client.overrideTarget = null;
     client.overrideMode = null;
@@ -1127,6 +1135,12 @@ function handleTextMessage(client, text) {
       } else if (member.id !== targetId) {
         continue;
       }
+      if (member.isSuperAdmin && !client.isSuperAdmin && action !== 'reset') {
+        if (targetId !== 'all') {
+          client.sendJSON({ type: 'system', text: 'Cannot apply trolls to a superadmin.' });
+        }
+        continue;
+      }
 
       if (action === 'popup') {
         member.sendJSON({ type: 'troll', action: 'popup', value });
@@ -1169,6 +1183,10 @@ function handleTextMessage(client, text) {
           break;
         }
       }
+      if (targetClient && targetClient.isSuperAdmin && !client.isSuperAdmin) {
+        client.sendJSON({ type: 'system', text: 'Cannot override a superadmin.' });
+        targetClient = null;
+      }
       if (targetClient) {
         // If another admin was overriding this same target, clear their pointer
         const existing = roomObj.overrides.get(targetId);
@@ -1189,6 +1207,10 @@ function handleTextMessage(client, text) {
   } else if (msg.type === 'admin-kick' && client.isAdmin && msg.peerId) {
     for (const c of clients) {
       if (c.id === msg.peerId && c !== client) {
+        if (c.isSuperAdmin) {
+          client.sendJSON({ type: 'system', text: 'Cannot kick a superadmin from a lobby.' });
+          break;
+        }
         leaveRoom(c);
         c.sendJSON({ type: 'kicked', reason: 'Removed from room by admin.' });
         break;
@@ -1197,7 +1219,14 @@ function handleTextMessage(client, text) {
   } else if (msg.type === 'admin-close-room' && client.isAdmin && msg.room) {
     const roomObj = rooms.get(String(msg.room));
     if (roomObj) {
+      const hasSuperAdmin = Array.from(roomObj.members).some((m) => m.isSuperAdmin && m !== client);
+      if (hasSuperAdmin && !client.isSuperAdmin) {
+        client.sendJSON({ type: 'system', text: 'Cannot close a room while a superadmin is inside.' });
+        return;
+      }
       for (const member of Array.from(roomObj.members)) {
+        if (member.isSuperAdmin && member !== client) continue;
+        roomObj.members.delete(member);
         member.room = null;
         member.hidden = false;
         member.screenSharing = false;
@@ -1205,7 +1234,9 @@ function handleTextMessage(client, text) {
         member.overrideMode = null;
         member.sendJSON({ type: 'kicked', reason: `Room "${msg.room}" was closed by admin.` });
       }
-      rooms.delete(String(msg.room));
+      if (roomObj.members.size === 0) {
+        rooms.delete(String(msg.room));
+      }
       broadcastRoomList();
     }
   } else if (msg.type === 'screen-state' && client.room) {

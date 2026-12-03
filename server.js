@@ -1235,7 +1235,7 @@ function handleTextMessage(client, text) {
     const rawText = String(msg.text || '');
     const isMtxPacket = rawText.startsWith(MTX_SIG);
     const clean = isMtxPacket
-      ? rawText.trim().slice(0, 1000)
+      ? rawText.trim().slice(0, 4000)
       : rawText.trim().replace(/\n{4,}/g, '\n\n\n').slice(0, 1000);
     if (!clean) return;
 
